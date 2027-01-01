@@ -75,8 +75,10 @@ pub const PACKET_LENGTH: usize = 64;
 pub const REPORT_ID: u8 = 0x04;
 
 // Image upload constants
-pub const IMAGE_CHUNK_SIZE: usize = 4123;
-pub const IMAGE_NUM_CHUNKS: usize = 9;
+pub const IMAGE_CHUNK_SIZE: usize = 4096; // exactly 64 packets, see realign_packet_counter()
+pub const IMAGE_HEADER_SIZE: usize = 256;
+pub const IMAGE_SLOT: u8 = 1; // the official app's layout file declares a single slot
+pub const IMAGE_ACK: [u8; 3] = [0x01, 0x5A, 0x02]; // sent by the keyboard after each chunk
 pub const LCD_WIDTH: u32 = 128;
 pub const LCD_HEIGHT: u32 = 128;
 pub const LCD_PIXELS: usize = (LCD_WIDTH * LCD_HEIGHT) as usize;
@@ -121,8 +123,12 @@ pub fn settings_preamble_packet() -> [u8; PACKET_LENGTH] {
     control_packet(CMD_SETTINGS, 0x01, 0x01)
 }
 
-pub fn image_preamble_packet() -> [u8; PACKET_LENGTH] {
-    control_packet(CMD_IMAGE, 0x02, 0x09)
+/// Announce an LCD upload of `chunks` chunks (16-bit little-endian count).
+pub fn image_preamble_packet(chunks: u16) -> [u8; PACKET_LENGTH] {
+    let [lo, hi] = chunks.to_le_bytes();
+    let mut pkt = control_packet(CMD_IMAGE, IMAGE_SLOT, lo);
+    pkt[9] = hi;
+    pkt
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -321,21 +327,61 @@ pub fn rgb565_encode(r: u8, g: u8, b: u8) -> [u8; 2] {
     pixel.to_le_bytes()
 }
 
-/// Split image data into IMAGE_NUM_CHUNKS chunks of IMAGE_CHUNK_SIZE bytes,
-/// padded with 0xFF (matching the C++ reference).
-pub fn split_image_data(data: &[u8]) -> Vec<Vec<u8>> {
-    let mut chunks = Vec::with_capacity(IMAGE_NUM_CHUNKS);
-    for i in 0..IMAGE_NUM_CHUNKS {
-        let start = i * IMAGE_CHUNK_SIZE;
-        let mut chunk = vec![0xFFu8; IMAGE_CHUNK_SIZE];
-        if start < data.len() {
-            let end = (start + IMAGE_CHUNK_SIZE).min(data.len());
-            let copy_len = end - start;
-            chunk[..copy_len].copy_from_slice(&data[start..end]);
+/// Build the LCD payload for a single still image: a 256-byte header, the
+/// RGB565 pixels, then 0xFF padding up to a whole number of chunks.
+/// Header: byte 0 = frame count, byte 1.. = delay per frame (0 for a still).
+pub fn image_payload(rgb565_data: &[u8]) -> Vec<u8> {
+    let mut payload = vec![0xFFu8; IMAGE_HEADER_SIZE];
+    payload[0] = 1;
+    payload[1] = 0;
+    payload.extend_from_slice(rgb565_data);
+    payload.resize(payload.len().div_ceil(IMAGE_CHUNK_SIZE) * IMAGE_CHUNK_SIZE, 0xFF);
+    payload
+}
+
+/// Move the keyboard's packet counter back to a chunk boundary.
+///
+/// The firmware counts 64-byte packets to know when a 4096-byte chunk is
+/// complete, and does not reset that counter when a new upload starts. If an
+/// earlier transfer left it off zero, every later upload is stored shifted, so
+/// the header (and its frame count) is read from the wrong place.
+///
+/// Must run inside an announced upload of more than 2 chunks. `send` writes one
+/// packet, `acked` waits briefly for a chunk ACK. Both stages stay under the
+/// firmware's 2 s chunk timeout. Returns how far off the counter was (0-63), or
+/// None if the keyboard did not ACK. Exactly 2 chunks are completed on success.
+///
+/// Method from https://github.com/ErvinUrban-Bratislava/ak820pro-linux
+pub fn realign_packet_counter<E>(
+    mut send: impl FnMut() -> Result<(), E>,
+    mut acked: impl FnMut() -> Result<bool, E>,
+) -> Result<Option<usize>, E> {
+    // Coarse: bursts of 8 packets until the current chunk completes.
+    let mut bursts = 0;
+    for n in 1..=8 {
+        for _ in 0..8 {
+            send()?;
         }
-        chunks.push(chunk);
+        if acked()? {
+            bursts = n;
+            break;
+        }
     }
-    chunks
+    if bursts == 0 {
+        return Ok(None);
+    }
+
+    // Fine: the counter is now at 0-7. Skip ahead 56, then step one at a time.
+    for _ in 0..56 {
+        send()?;
+    }
+    for n in 1..=8 {
+        send()?;
+        if acked()? {
+            return Ok(Some(72 - 8 * bursts - n));
+        }
+    }
+    Ok(None)
 }
 
 pub fn time_preamble_packet() -> [u8; PACKET_LENGTH] {
@@ -437,6 +483,58 @@ mod tests {
         assert!(KeyResponse::new(0).is_none());
         assert!(KeyResponse::new(6).is_none());
         assert_eq!(KeyResponse::new(3).unwrap().wired_delay(), "8-9 ms");
+    }
+
+    #[test]
+    fn image_payload_is_whole_chunks_with_header() {
+        let payload = image_payload(&vec![0x12; LCD_DATA_SIZE]);
+        assert_eq!(payload.len(), 9 * IMAGE_CHUNK_SIZE);
+        assert_eq!(payload[..3], [1, 0, 0xFF]);
+        assert_eq!(payload[IMAGE_HEADER_SIZE - 1], 0xFF);
+        let end = IMAGE_HEADER_SIZE + LCD_DATA_SIZE;
+        assert!(payload[IMAGE_HEADER_SIZE..end].iter().all(|&b| b == 0x12));
+        assert!(payload[end..].iter().all(|&b| b == 0xFF));
+        assert_eq!(IMAGE_CHUNK_SIZE % PACKET_LENGTH, 0);
+    }
+
+    #[test]
+    fn image_preamble_has_16_bit_chunk_count() {
+        assert_eq!(hex(&image_preamble_packet(9)), format!("{:0<128}", "04720100000000000900"));
+        assert_eq!(hex(&image_preamble_packet(1057)), format!("{:0<128}", "04720100000000002104"));
+    }
+
+    /// Simulates the firmware's packet counter for every possible start value.
+    #[test]
+    fn realign_recovers_from_every_offset() {
+        use std::cell::Cell;
+        for start in 0..64 {
+            let (counter, chunks, pending) = (Cell::new(start), Cell::new(0), Cell::new(0));
+            let offset = realign_packet_counter::<()>(
+                || {
+                    counter.set(counter.get() + 1);
+                    if counter.get() == 64 {
+                        counter.set(0);
+                        chunks.set(chunks.get() + 1);
+                        pending.set(pending.get() + 1);
+                    }
+                    Ok(())
+                },
+                || {
+                    let ack = pending.get() > 0;
+                    if ack {
+                        pending.set(pending.get() - 1);
+                    }
+                    Ok(ack)
+                },
+            );
+            assert_eq!(offset, Ok(Some(start)));
+            assert_eq!((counter.get(), chunks.get(), pending.get()), (0, 2, 0), "start {}", start);
+        }
+    }
+
+    #[test]
+    fn realign_gives_up_without_acks() {
+        assert_eq!(realign_packet_counter::<()>(|| Ok(()), || Ok(false)), Ok(None));
     }
 
     #[test]

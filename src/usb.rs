@@ -14,6 +14,12 @@ const DATA_INTERFACE: u8 = 2;
 const DATA_EP_OUT: u8 = 0x03; // EP3 OUT on interface 2
 const TIMEOUT: Duration = Duration::from_millis(1000);
 
+// LCD uploads. A chunk takes ~90 ms to write to flash, the last one ~350 ms.
+// The firmware gives up on an upload after 2 s without a complete chunk.
+const CHUNK_ACK_TIMEOUT: Duration = Duration::from_millis(1800);
+const ALIGN_ACK_TIMEOUT: Duration = Duration::from_millis(200);
+const UPLOAD_ABORT_DELAY: Duration = Duration::from_millis(2200);
+
 // USB HID Class request codes
 const HID_SET_REPORT: u8 = 0x09;
 const HID_GET_REPORT: u8 = 0x01;
@@ -28,6 +34,8 @@ pub struct UsbDevice {
     handle: DeviceHandle<GlobalContext>,
     iface: u8,
     data_iface_claimed: bool,
+    data_ep_in: u8,
+    data_aligned: bool,
     model: &'static Model,
 }
 
@@ -62,7 +70,7 @@ impl UsbDevice {
             .context(format!("Failed to claim interface {}", iface))?;
 
         eprintln!("Connected to {} [{:04x}] (interface {})", model.name, model.pid, iface);
-        Ok(Self { handle, iface, data_iface_claimed: false, model })
+        Ok(Self { handle, iface, data_iface_claimed: false, data_ep_in: 0, data_aligned: false, model })
     }
 
     pub fn model(&self) -> &'static Model {
@@ -76,6 +84,7 @@ impl UsbDevice {
             return Ok(());
         }
         let data_iface = DATA_INTERFACE;
+        self.data_ep_in = self.find_data_ep_in()?;
         if self.handle.kernel_driver_active(data_iface).unwrap_or(false) {
             self.handle.detach_kernel_driver(data_iface)
                 .context("Failed to detach kernel driver from data interface")?;
@@ -84,6 +93,20 @@ impl UsbDevice {
             .context(format!("Failed to claim data interface {}", data_iface))?;
         self.data_iface_claimed = true;
         Ok(())
+    }
+
+    /// Find the interrupt IN endpoint that carries the chunk ACKs.
+    fn find_data_ep_in(&self) -> Result<u8> {
+        let config = self.handle.device().active_config_descriptor()
+            .context("Failed to read USB configuration")?;
+        let ep = config.interfaces()
+            .filter(|i| i.number() == DATA_INTERFACE)
+            .flat_map(|i| i.descriptors())
+            .flat_map(|d| d.endpoint_descriptors())
+            .find(|e| e.direction() == rusb::Direction::In
+                && e.transfer_type() == rusb::TransferType::Interrupt)
+            .map(|e| e.address());
+        ep.ok_or_else(|| anyhow::anyhow!("Data interface {} has no interrupt IN endpoint", DATA_INTERFACE))
     }
 
     /// Send a HID SET_REPORT(Feature) via USB control transfer.
@@ -191,36 +214,13 @@ impl UsbDevice {
             self.claim_data_interface()?;
         }
 
-        // Transaction: START → IMAGE_PREAMBLE → 9 chunks via interrupt OUT → FINISH
-        self.send_feature(&start_packet())?;
-        self.send_feature(&image_preamble_packet())?;
-
-        let debug = std::env::var("AK820_DEBUG").is_ok();
-
-        // Split into 9 chunks of 4123 bytes (padded with 0xFF).
-        // Each chunk is sent as 64-byte interrupt packets; the last packet of
-        // each chunk is 27 bytes (short packet = chunk boundary delimiter).
-        let chunks = split_image_data(rgb565_data);
-
-        for (ci, chunk) in chunks.iter().enumerate() {
-            for pkt in chunk.chunks(PACKET_LENGTH) {
-                self.handle.write_interrupt(
-                    DATA_EP_OUT,
-                    pkt,
-                    TIMEOUT,
-                ).with_context(|| format!(
-                    "Interrupt write failed at chunk {}/9 ({} bytes)",
-                    ci + 1, pkt.len()
-                ))?;
-            }
-            if debug {
-                eprintln!("  Chunk {}/9 sent ({} bytes)", ci + 1, chunk.len());
-            }
-            // Inter-chunk delay — device needs time to process each chunk
-            std::thread::sleep(Duration::from_millis(50));
+        let result = self.send_image(&image_payload(rgb565_data));
+        if result.is_err() {
+            // The packet counter is unknown now, so realign before the next upload.
+            // Wait for the firmware to time out of this one first.
+            self.data_aligned = false;
+            std::thread::sleep(UPLOAD_ABORT_DELAY);
         }
-
-        self.send_feature(&finish_packet())?;
 
         // Only release if we claimed it ourselves (one-off upload)
         if need_release {
@@ -228,9 +228,99 @@ impl UsbDevice {
             let _ = self.handle.attach_kernel_driver(DATA_INTERFACE);
             self.data_iface_claimed = false;
         }
+        result
+    }
 
+    /// Transaction: START → IMAGE_PREAMBLE → chunks, each ACKed → SAVE.
+    /// No FINISH: it restarts the animation player.
+    fn send_image(&mut self, payload: &[u8]) -> Result<()> {
+        if !self.data_aligned {
+            self.align_data_pipe()?;
+            self.data_aligned = true;
+        }
+
+        let debug = std::env::var("AK820_DEBUG").is_ok();
+        let total = payload.len() / IMAGE_CHUNK_SIZE;
+        self.start_image(total as u16)?;
+        for (i, chunk) in payload.chunks_exact(IMAGE_CHUNK_SIZE).enumerate() {
+            self.send_chunk(chunk)
+                .with_context(|| format!("LCD upload failed at chunk {}/{}", i + 1, total))?;
+            if debug {
+                eprintln!("  Chunk {}/{} acknowledged", i + 1, total);
+            }
+        }
+        self.save_image()
+    }
+
+    /// Reset the keyboard's packet counter with a 3-chunk dummy upload.
+    /// See `realign_packet_counter` for why this is needed.
+    fn align_data_pipe(&self) -> Result<()> {
+        self.start_image(3)?;
+        let offset = realign_packet_counter(
+            || self.write_data(&[0u8; PACKET_LENGTH]),
+            || self.read_ack(ALIGN_ACK_TIMEOUT),
+        )?;
+        let Some(offset) = offset else {
+            bail!("Keyboard did not acknowledge LCD data while aligning");
+        };
+        self.send_chunk(&[0u8; IMAGE_CHUNK_SIZE])?;
+        self.save_image()?;
+        if std::env::var("AK820_DEBUG").is_ok() {
+            eprintln!("  LCD packet counter was off by {}", offset);
+        }
+        Ok(())
+    }
+
+    fn start_image(&self, chunks: u16) -> Result<()> {
+        self.send_feature(&start_packet())?;
+        self.send_feature(&image_preamble_packet(chunks))?;
+        // The keyboard switches to its loading screen
+        std::thread::sleep(Duration::from_millis(350));
+        // Drop ACKs left unread by an earlier transfer
+        for _ in 0..64 {
+            if !self.read_ack(Duration::from_millis(10))? {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    fn save_image(&self) -> Result<()> {
+        std::thread::sleep(Duration::from_millis(100));
+        self.send_feature(&save_packet())?;
         std::thread::sleep(Duration::from_millis(100));
         Ok(())
+    }
+
+    /// Send one chunk and wait until the keyboard has written it to flash.
+    fn send_chunk(&self, chunk: &[u8]) -> Result<()> {
+        for pkt in chunk.chunks(PACKET_LENGTH) {
+            self.write_data(pkt)?;
+        }
+        if !self.read_ack(CHUNK_ACK_TIMEOUT)? {
+            bail!("No acknowledgement from the keyboard");
+        }
+        Ok(())
+    }
+
+    fn write_data(&self, pkt: &[u8]) -> Result<()> {
+        let n = self.handle.write_interrupt(DATA_EP_OUT, pkt, TIMEOUT)
+            .context("Interrupt write failed")?;
+        if n != pkt.len() {
+            bail!("Short interrupt write ({} of {} bytes)", n, pkt.len());
+        }
+        Ok(())
+    }
+
+    /// Wait for a chunk ACK. Returns false on timeout.
+    fn read_ack(&self, timeout: Duration) -> Result<bool> {
+        let mut buf = [0u8; PACKET_LENGTH];
+        match self.handle.read_interrupt(self.data_ep_in, &mut buf, timeout) {
+            Ok(n) if buf[..n].starts_with(&IMAGE_ACK) => Ok(true),
+            Ok(n) => bail!("Unexpected reply to LCD data: {:02x?}", &buf[..n.min(8)]),
+            Err(rusb::Error::Timeout) => Ok(false),
+            Err(e) => Err(e).context("Interrupt read failed"),
+        }
     }
 
     /// Sync the keyboard's internal clock to the given time.
